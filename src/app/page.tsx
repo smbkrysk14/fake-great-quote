@@ -127,6 +127,7 @@ export default function Home() {
                 <button
                   style={styles.secondaryButton}
                   onClick={() => {
+                    if (!state.data) return;
                     navigator.clipboard.writeText(`${state.data.quote}\n— ${state.data.person}`);
                   }}
                 >
