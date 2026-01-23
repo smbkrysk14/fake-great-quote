@@ -1,4 +1,5 @@
 import OpenAI from "openai";
+import { kv } from "@vercel/kv";
 
 export const runtime = "nodejs"; // 念のため
 
@@ -10,8 +11,124 @@ type Quote = {
   quote: string;
 };
 
+const LIMIT_PER_DAY = Number(process.env.DAILY_QUOTE_LIMIT ?? "30");
+const QUOTA_KEY_PREFIX = "fakegreatquote:quota";
+const hasKvConfig = Boolean(
+  process.env.KV_REST_API_URL && process.env.KV_REST_API_TOKEN,
+);
+const localCounters = new Map<string, { count: number; expiresAt: number }>();
+
+const jstDateKey = () => {
+  return new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Tokyo" });
+};
+
+const secondsUntilNextJstMidnight = () => {
+  const now = new Date();
+  const jstNow = new Date(now.toLocaleString("en-US", { timeZone: "Asia/Tokyo" }));
+  const nextMidnightJst = new Date(
+    jstNow.getFullYear(),
+    jstNow.getMonth(),
+    jstNow.getDate() + 1,
+    0,
+    0,
+    0,
+  );
+  return Math.max(1, Math.floor((nextMidnightJst.getTime() - jstNow.getTime()) / 1000));
+};
+
+const buildRateLimitHeaders = (remaining: number, retryAfter?: number) => {
+  const headers: Record<string, string> = {
+    "Cache-Control": "no-store",
+    "X-RateLimit-Limit": String(LIMIT_PER_DAY),
+    "X-RateLimit-Remaining": String(Math.max(0, remaining)),
+  };
+  if (retryAfter) {
+    headers["Retry-After"] = String(retryAfter);
+  }
+  return headers;
+};
+
+const incrementLocalCounter = (key: string, ttlSeconds: number) => {
+  const now = Date.now();
+  const existing = localCounters.get(key);
+  if (!existing || existing.expiresAt <= now) {
+    localCounters.set(key, { count: 1, expiresAt: now + ttlSeconds * 1000 });
+    return 1;
+  }
+  existing.count += 1;
+  return existing.count;
+};
+
 export async function GET() {
   try {
+    const dateKey = jstDateKey();
+    const kvKey = `${QUOTA_KEY_PREFIX}:${dateKey}`;
+    const retryAfterHeader = secondsUntilNextJstMidnight();
+    const ttlSeconds = retryAfterHeader + 60;
+    let count = 0;
+    if (hasKvConfig) {
+      try {
+        count = await kv.incr(kvKey);
+        if (count === 1) {
+          await kv.expire(kvKey, ttlSeconds);
+        }
+      } catch {
+        console.log(
+          JSON.stringify({
+            kind: "kv_error",
+            dateKey,
+            store: "kv",
+            limit: LIMIT_PER_DAY,
+            count,
+            decision: "block",
+            retryAfterSec: retryAfterHeader,
+            ttlSec: ttlSeconds,
+          }),
+        );
+        return Response.json(
+          { ok: false, error: "quota_store_unavailable", limit: LIMIT_PER_DAY },
+          { status: 503, headers: buildRateLimitHeaders(0) },
+        );
+      }
+    } else {
+      count = incrementLocalCounter(kvKey, ttlSeconds);
+    }
+
+    if (count > LIMIT_PER_DAY) {
+      console.log(
+        JSON.stringify({
+          kind: "quota_check",
+          dateKey,
+          store: hasKvConfig ? "kv" : "memory",
+          limit: LIMIT_PER_DAY,
+          count,
+          decision: "block",
+          retryAfterSec: retryAfterHeader,
+          ttlSec: hasKvConfig ? ttlSeconds : undefined,
+        }),
+      );
+      return Response.json(
+        { ok: false, error: "Daily limit exceeded", limit: LIMIT_PER_DAY },
+        {
+          status: 429,
+          headers: buildRateLimitHeaders(0, retryAfterHeader),
+        },
+      );
+    }
+
+    console.log(
+      JSON.stringify({
+        kind: "quota_check",
+        dateKey,
+        store: hasKvConfig ? "kv" : "memory",
+        limit: LIMIT_PER_DAY,
+        count,
+        decision: "allow",
+        retryAfterSec: retryAfterHeader,
+        ttlSec: hasKvConfig ? ttlSeconds : undefined,
+      }),
+    );
+
     const schema = {
       type: "object",
       additionalProperties: false,
@@ -84,11 +201,14 @@ export async function GET() {
     // id が空なら補完（保険）
     if (!data.id) data.id = crypto.randomUUID();
 
-    return Response.json(data, { status: 200 });
+    return Response.json(data, {
+      status: 200,
+      headers: buildRateLimitHeaders(Math.max(0, LIMIT_PER_DAY - count)),
+    });
   } catch (e: any) {
     return Response.json(
       { error: "failed_to_generate_quote" },
-      { status: 500 }
+      { status: 500, headers: buildRateLimitHeaders(0) }
     );
   }
 }

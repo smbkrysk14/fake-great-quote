@@ -1,9 +1,9 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
-const LAST_DATE_KEY = "fgq:lastDate";
-const QUOTE_KEY = "fgq:quote";
+
+const CACHE_KEY = "fgq:quote-cache:v1";
 
 type QuotePayload = {
   id: string;
@@ -11,44 +11,89 @@ type QuotePayload = {
   quote: string;
 };
 
+type QuoteCache = {
+  date: string;
+  payload: QuotePayload;
+};
+
+type Profile = {
+  name: string;
+  headline: string;
+  bio: string[];
+  achievements: string[];
+  episode: string;
+  styleTags: string[];
+};
+
 type ViewState = {
   loading: boolean;
   error: string | null;
+  errorKind: "quota" | "other" | null;
   data: QuotePayload | null;
 };
 
+type ProfileState = {
+  open: boolean;
+  loading: boolean;
+  error: string | null;
+  data: Profile | null;
+};
+
 const getToday = () => {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, "0");
-  const day = String(now.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
+  return new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Tokyo" });
+};
+
+const isValidPayload = (value: unknown): value is QuotePayload => {
+  if (!value || typeof value !== "object") return false;
+  const record = value as Record<string, unknown>;
+  return (
+    typeof record.id === "string" &&
+    record.id.length > 0 &&
+    typeof record.person === "string" &&
+    record.person.length > 0 &&
+    typeof record.quote === "string" &&
+    record.quote.length > 0
+  );
 };
 
 export default function Home() {
   const [state, setState] = useState<ViewState>({
     loading: true,
     error: null,
+    errorKind: null,
     data: null,
   });
+  const [profileState, setProfileState] = useState<ProfileState>({
+    open: false,
+    loading: false,
+    error: null,
+    data: null,
+  });
+  const profileCacheRef = useRef<Record<string, Profile>>({});
 
   useEffect(() => {
     let active = true;
 
     const loadQuote = async () => {
       const today = getToday();
-      const lastDate = localStorage.getItem(LAST_DATE_KEY);
-      const cached = localStorage.getItem(QUOTE_KEY);
+      const cached = localStorage.getItem(CACHE_KEY);
 
-      if (lastDate === today && cached) {
+      if (cached) {
         try {
-          const parsed = JSON.parse(cached) as QuotePayload;
-          if (active) {
-            setState({ loading: false, error: null, data: parsed });
+          const parsed = JSON.parse(cached) as QuoteCache;
+          if (parsed?.date === today && isValidPayload(parsed.payload)) {
+            if (active) {
+              setState({
+                loading: false,
+                error: null,
+                errorKind: null,
+                data: parsed.payload,
+              });
+            }
+            return;
           }
-          return;
         } catch {
-          localStorage.removeItem(QUOTE_KEY);
+          // キャッシュ破損は無視して再取得
         }
       }
 
@@ -59,17 +104,28 @@ export default function Home() {
       try {
         const response = await fetch("/api/quote", { cache: "no-store" });
         if (!response.ok) {
-          throw new Error("API error");
+          const message =
+            response.status === 429
+              ? "本日の上限に達しました。"
+              : "取得に失敗しました。";
+          throw new Error(message);
         }
         const data = (await response.json()) as QuotePayload;
-        localStorage.setItem(LAST_DATE_KEY, today);
-        localStorage.setItem(QUOTE_KEY, JSON.stringify(data));
-        if (active) {
-          setState({ loading: false, error: null, data });
+        if (!isValidPayload(data)) {
+          throw new Error("Invalid payload");
         }
-      } catch {
+        const cache: QuoteCache = { date: today, payload: data };
+        localStorage.setItem(CACHE_KEY, JSON.stringify(cache));
         if (active) {
-          setState({ loading: false, error: "取得に失敗しました。", data: null });
+          setState({ loading: false, error: null, errorKind: null, data });
+        }
+      } catch (error) {
+        if (active) {
+          const message =
+            error instanceof Error ? error.message : "取得に失敗しました。";
+          const errorKind =
+            message === "本日の上限に達しました。" ? "quota" : "other";
+          setState({ loading: false, error: message, errorKind, data: null });
         }
       }
     };
@@ -80,6 +136,10 @@ export default function Home() {
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    setProfileState({ open: false, loading: false, error: null, data: null });
+  }, [state.data?.person]);
 
   const today = getToday();
 
@@ -100,14 +160,57 @@ export default function Home() {
               <div style={{ ...styles.skeletonLine, width: "95%" }} />
               <div style={{ ...styles.skeletonLine, width: "72%" }} />
               <div style={{ ...styles.skeletonLine, width: "40%", marginTop: 18 }} />
-              <p style={styles.loadingText}>生成中…</p>
+              <p style={styles.loadingText}>
+                生成中…
+                <svg
+                  aria-hidden="true"
+                  width="14"
+                  height="14"
+                  viewBox="0 0 16 16"
+                  style={{ marginLeft: 6, verticalAlign: -2 }}
+                >
+                  <circle
+                    cx="8"
+                    cy="8"
+                    r="6.5"
+                    stroke="rgba(17, 24, 39, 0.2)"
+                    strokeWidth="2"
+                    fill="none"
+                  />
+                  <circle
+                    cx="8"
+                    cy="8"
+                    r="6.5"
+                    stroke="rgba(17, 24, 39, 0.6)"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    fill="none"
+                    strokeDasharray="10 40"
+                  >
+                    <animateTransform
+                      attributeName="transform"
+                      type="rotate"
+                      from="0 8 8"
+                      to="360 8 8"
+                      dur="0.9s"
+                      repeatCount="indefinite"
+                    />
+                  </circle>
+                </svg>
+              </p>
             </div>
           )}
 
           {state.error && (
             <div style={styles.errorBox} role="alert">
-              <p style={styles.errorTitle}>うまく取得できませんでした</p>
-              <p style={styles.errorDesc}>{state.error}</p>
+              <p style={styles.errorTitle}>
+                {state.errorKind === "quota"
+                  ? "本日の上限に達しました。"
+                  : "うまく取得できませんでした"}
+              </p>
+              {state.errorKind !== "quota" && (
+                <p style={styles.errorDesc}>{state.error}</p>
+              )}
               <button
                 style={styles.button}
                 onClick={() => location.reload()}
@@ -121,7 +224,136 @@ export default function Home() {
             <div>
               <p style={styles.quote}>&ldquo;{state.data.quote}&rdquo;</p>
               <div style={styles.divider} />
-              <p style={styles.person}>— {state.data.person}</p>
+              <p style={styles.person}>
+                —{" "}
+                <button
+                  type="button"
+                  style={styles.personButton}
+                  onClick={async () => {
+                    if (!state.data) return;
+                    if (profileState.open) {
+                      setProfileState((prev) => ({ ...prev, open: false }));
+                      return;
+                    }
+                    const name = state.data.person;
+                    const cachedProfile = profileCacheRef.current[name];
+                    if (cachedProfile) {
+                      setProfileState({
+                        open: true,
+                        loading: false,
+                        error: null,
+                        data: cachedProfile,
+                      });
+                      return;
+                    }
+                    setProfileState({
+                      open: true,
+                      loading: true,
+                      error: null,
+                      data: null,
+                    });
+                    try {
+                      const response = await fetch(
+                        `/api/person?name=${encodeURIComponent(name)}`,
+                        { cache: "no-store" },
+                      );
+                      if (!response.ok) {
+                        throw new Error("取得に失敗しました。");
+                      }
+                      const json = (await response.json()) as {
+                        ok: boolean;
+                        profile?: Profile;
+                      };
+                      if (!json.ok || !json.profile) {
+                        throw new Error("取得に失敗しました。");
+                      }
+                      profileCacheRef.current[name] = json.profile;
+                      setProfileState({
+                        open: true,
+                        loading: false,
+                        error: null,
+                        data: json.profile,
+                      });
+                    } catch (error) {
+                      const message =
+                        error instanceof Error
+                          ? error.message
+                          : "取得に失敗しました。";
+                      setProfileState({
+                        open: true,
+                        loading: false,
+                        error: message,
+                        data: null,
+                      });
+                    }
+                  }}
+                >
+                  {state.data.person}
+                </button>
+              </p>
+
+              {profileState.open && (
+                <section style={styles.profileCard}>
+                  {profileState.loading && <p>読み込み中…</p>}
+                  {profileState.error && <p>{profileState.error}</p>}
+                  {profileState.data && (
+                    <div style={styles.profileBody}>
+                      <div>
+                        <p style={styles.profileKicker}>Profile</p>
+                        <h2 style={styles.profileName}>
+                          {profileState.data.name}
+                        </h2>
+                        <p style={styles.profileHeadline}>
+                          {profileState.data.headline}
+                        </p>
+                      </div>
+                      <div>
+                        <p style={styles.profileSection}>経歴</p>
+                        <ul style={styles.profileList}>
+                          {profileState.data.bio.map((item, index) => (
+                            <li key={`bio-${index}`}>{item}</li>
+                          ))}
+                        </ul>
+                      </div>
+                      <div>
+                        <p style={styles.profileSection}>代表的な功績</p>
+                        <ul style={styles.profileList}>
+                          {profileState.data.achievements.map((item, index) => (
+                            <li key={`ach-${index}`}>{item}</li>
+                          ))}
+                        </ul>
+                      </div>
+                      <div>
+                        <p style={styles.profileSection}>名言の背景</p>
+                        <p style={styles.profileEpisode}>
+                          {profileState.data.episode}
+                        </p>
+                      </div>
+                      <div style={styles.profileTags}>
+                        {profileState.data.styleTags.map((tag, index) => (
+                          <span key={`tag-${index}`} style={styles.profileTag}>
+                            {tag}
+                          </span>
+                        ))}
+                      </div>
+                      <div>
+                        <button
+                          type="button"
+                          style={styles.profileClose}
+                          onClick={() =>
+                            setProfileState((prev) => ({
+                              ...prev,
+                              open: false,
+                            }))
+                          }
+                        >
+                          閉じる
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </section>
+              )}
 
               <div style={styles.actions}>
                 <button
@@ -137,8 +369,7 @@ export default function Home() {
                   style={styles.secondaryButton}
                   onClick={() => {
                     // 今日のキャッシュを消して再生成（デバッグ・遊び用）
-                    localStorage.removeItem(LAST_DATE_KEY);
-                    localStorage.removeItem(QUOTE_KEY);
+                    localStorage.removeItem(CACHE_KEY);
                     location.reload();
                   }}
                 >
@@ -228,6 +459,81 @@ const styles: Record<string, React.CSSProperties> = {
     fontSize: 14,
     color: "#374151",
     fontWeight: 600,
+  },
+  personButton: {
+    appearance: "none",
+    border: "none",
+    background: "transparent",
+    color: "inherit",
+    fontSize: "inherit",
+    fontWeight: "inherit",
+    padding: 0,
+    cursor: "pointer",
+    textDecoration: "underline",
+    textDecorationColor: "rgba(17, 24, 39, 0.3)",
+    textUnderlineOffset: 3,
+  },
+  profileCard: {
+    marginTop: 16,
+    padding: "16px",
+    borderRadius: 14,
+    background: "#f9fafb",
+    border: "1px solid rgba(17,24,39,0.08)",
+  },
+  profileBody: {
+    display: "flex",
+    flexDirection: "column",
+    gap: 12,
+  },
+  profileKicker: {
+    margin: 0,
+    fontSize: 12,
+    color: "#6b7280",
+  },
+  profileName: {
+    margin: "6px 0 0",
+    fontSize: 20,
+  },
+  profileHeadline: {
+    margin: "8px 0 0",
+    color: "#374151",
+  },
+  profileSection: {
+    margin: "0 0 6px",
+    fontSize: 13,
+    fontWeight: 600,
+    color: "#111827",
+  },
+  profileList: {
+    margin: 0,
+    paddingLeft: 18,
+  },
+  profileEpisode: {
+    margin: 0,
+    color: "#374151",
+  },
+  profileTags: {
+    display: "flex",
+    gap: 8,
+    flexWrap: "wrap",
+  },
+  profileTag: {
+    fontSize: 12,
+    padding: "4px 10px",
+    borderRadius: 999,
+    background: "#ffffff",
+    color: "#374151",
+    border: "1px solid rgba(17,24,39,0.08)",
+  },
+  profileClose: {
+    appearance: "none",
+    border: "1px solid rgba(17,24,39,0.12)",
+    background: "white",
+    color: "#374151",
+    padding: "6px 10px",
+    borderRadius: 999,
+    fontSize: 12,
+    cursor: "pointer",
   },
   actions: {
     display: "flex",
